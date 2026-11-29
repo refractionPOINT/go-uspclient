@@ -80,15 +80,20 @@ type reconnectBackoff struct {
 	until   time.Time
 }
 
-func (b *reconnectBackoff) wait(ctx context.Context) error {
-	if b.until.IsZero() {
+func (b *reconnectBackoff) wait(ctx context.Context, debugLog func(string)) error {
+	scheduled := b.until.IsZero()
+	var delay time.Duration
+	if scheduled {
 		floor := b.ceiling / 2
-		delay := floor + rand.N(b.ceiling-floor+1)
+		delay = floor + rand.N(b.ceiling-floor+1)
 		b.until = time.Now().Add(delay)
 		b.ceiling = min(2*b.ceiling, b.max)
 	}
 	timer := time.NewTimer(time.Until(b.until))
 	defer timer.Stop()
+	if scheduled && debugLog != nil {
+		debugLog("usp-client retry in " + delay.String())
+	}
 	select {
 	case <-ctx.Done():
 		// If a per-attempt timeout interrupted the wait, the outer loop
@@ -584,7 +589,7 @@ func (c *Client) connectBeforeWorkers(ctx context.Context, beforeWorkers func(),
 
 		if i < maxAttempts-1 {
 			c.onWarning(fmt.Sprintf("Dial attempt %d failed: %v, retrying...", i+1, err))
-			if err := backoff.wait(ctx); err != nil {
+			if err := backoff.wait(ctx, c.options.DebugLog); err != nil {
 				return err
 			}
 		}
@@ -776,7 +781,7 @@ func (c *Client) Reconnect() {
 			}
 			c.setLastError(err)
 			c.onWarning(fmt.Sprintf("error reconnecting: %v", err))
-			if backoff.wait(closeCtx) != nil {
+			if backoff.wait(closeCtx, c.options.DebugLog) != nil {
 				return
 			}
 		}

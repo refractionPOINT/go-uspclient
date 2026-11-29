@@ -1,6 +1,7 @@
 package uspclient
 
 import (
+	"context"
 	"io"
 	"net"
 	"net/http"
@@ -13,33 +14,85 @@ import (
 	"github.com/google/uuid"
 )
 
+// A negative duration marks an actual HTTP dial. Nonnegative durations
+// come from the client when it schedules the retry, before the next dial.
+const reconnectTestDial = -1 * time.Second
+
+func nextReconnectEvent(t *testing.T, events <-chan time.Duration) time.Duration {
+	t.Helper()
+	select {
+	case event := <-events:
+		return event
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for a dial or retry")
+		return 0
+	}
+}
+
+func expectReconnectDial(t *testing.T, events <-chan time.Duration) {
+	t.Helper()
+	if event := nextReconnectEvent(t, events); event != reconnectTestDial {
+		t.Fatalf("expected a dial, got a retry in %v", event)
+	}
+}
+
+func expectReconnectWait(t *testing.T, events <-chan time.Duration, ceiling time.Duration) time.Duration {
+	t.Helper()
+	delay := nextReconnectEvent(t, events)
+	if delay < ceiling/2 || delay > ceiling {
+		t.Fatalf("retry wait %v outside [%v, %v]", delay, ceiling/2, ceiling)
+	}
+	return delay
+}
+
+func reconnectDebugDelay(t *testing.T, message string) (time.Duration, bool) {
+	raw, ok := strings.CutPrefix(message, "usp-client retry in ")
+	if !ok {
+		return 0, false
+	}
+	delay, err := time.ParseDuration(raw)
+	if err != nil {
+		t.Errorf("invalid retry debug event: %v", err)
+	}
+	return delay, true
+}
+
 func TestReconnectJitter(t *testing.T) {
-	for _, name := range []string{"direct", "forward proxy"} {
+	for _, useProxy := range []bool{false, true} {
+		name := "direct"
+		if useProxy {
+			name = "forward proxy"
+		}
 		t.Run(name, func(t *testing.T) {
-			const base = 160 * time.Millisecond
+			const base = 20 * time.Millisecond
 			oldDelay := reconnectRetryDelay.Swap(int64(base))
 			t.Cleanup(func() { reconnectRetryDelay.Store(oldDelay) })
 
 			var remainingRefusals atomic.Int32
-			attempts := make(chan time.Time, 32)
-			warnings := make(chan struct{}, 32)
+			var cancelNextWait atomic.Bool
+			events := make(chan time.Duration, 32)
+			releaseWait, release := context.WithCancel(t.Context())
+			defer release()
 			backend := newAckDrivenServerWithAdmission(t, func() bool {
-				attempts <- time.Now()
-				return remainingRefusals.Add(-1) < 0
+				admitted := remainingRefusals.Add(-1) < 0
+				events <- reconnectTestDial
+				return admitted
 			})
-
 			options := ClientOptions{
 				Identity: Identity{Oid: uuid.NewString(), InstallationKey: "test"},
 				DestURL:  backend.url(),
 				Hostname: "reconnect-test",
 				Platform: "text",
-				OnWarning: func(message string) {
-					if strings.HasPrefix(message, "Dial attempt ") || strings.HasPrefix(message, "error reconnecting:") {
-						warnings <- struct{}{}
+				DebugLog: func(message string) {
+					if delay, ok := reconnectDebugDelay(t, message); ok {
+						events <- delay
+						if cancelNextWait.Load() {
+							<-releaseWait.Done()
+						}
 					}
 				},
 			}
-			if name == "forward proxy" {
+			if useProxy {
 				options.Proxy.URL = newReconnectTestProxy(t, backend.srv.Listener.Addr().String())
 			}
 			client, err := NewClient(t.Context(), options)
@@ -48,103 +101,128 @@ func TestReconnectJitter(t *testing.T) {
 			}
 			t.Cleanup(func() { client.Close() })
 
-			nextAttempt := func() time.Time {
-				t.Helper()
-				select {
-				case at := <-attempts:
-					return at
-				case <-time.After(800 * time.Millisecond):
-					t.Fatal("timed out waiting for a dial")
-					return time.Time{}
-				}
-			}
-			receive := func() uint64 {
+			nextFrame := func() uint64 {
 				t.Helper()
 				select {
 				case seq := <-backend.received:
 					return seq
-				case <-time.After(2 * time.Second):
+				case <-time.After(10 * time.Second):
 					t.Fatal("timed out waiting for a frame")
 					return 0
 				}
 			}
-			checkWait := func(wait, ceiling time.Duration) {
-				t.Helper()
-				// Allow for socket scheduling overhead when measuring between
-				// requests, rather than directly observing the retry timer.
-				if wait < ceiling/2-15*time.Millisecond || wait > ceiling+100*time.Millisecond {
-					t.Fatalf("retry waited %v, want a jittered wait with ceiling %v", wait, ceiling)
-				}
-			}
-			drop := func(refusals int32) time.Time {
+			drop := func(refusals int32) {
 				t.Helper()
 				remainingRefusals.Store(refusals)
-				droppedAt := time.Now()
 				backend.dropConnection()
-				first := nextAttempt()
-				// The old sender can take up to 500 ms to stop.
-				if elapsed := first.Sub(droppedAt); elapsed > 500*time.Millisecond+base/2 {
-					t.Fatalf("first reconnect waited %v", elapsed)
-				}
-				return first
+				expectReconnectDial(t, events)
 			}
 
-			nextAttempt() // Initial connection.
+			expectReconnectDial(t, events) // Initial connection.
 			if err := client.Ship(textMsg(testMsgPayload), time.Second); err != nil {
 				t.Fatal(err)
 			}
-			seq := receive()
+			seq := nextFrame()
 
-			// Exercise both inner proxy retries and outer cycles past the cap.
-			last := drop(9)
-			shortest, longest := 3*base, time.Duration(0)
+			// Cross from inner proxy retries into outer cycles past the cap.
+			drop(9)
+			delays := make(map[time.Duration]bool)
 			for i := 0; i < 9; i++ {
-				at := nextAttempt()
-				wait := at.Sub(last)
-				last = at
+				ceiling := 2 * base
 				if i == 0 {
-					checkWait(wait, base)
-				} else {
-					checkWait(wait, 2*base)
-					shortest = min(shortest, wait)
-					longest = max(longest, wait)
+					ceiling = base
+				}
+				delay := expectReconnectWait(t, events, ceiling)
+				expectReconnectDial(t, events)
+				if i > 0 {
+					delays[delay] = true
 				}
 			}
-			if longest-shortest < 20*time.Millisecond {
-				t.Fatalf("capped retry waits clustered between %v and %v", shortest, longest)
+			if len(delays) < 2 {
+				t.Fatalf("all capped retry waits were the same: %v", delays)
 			}
-			if got := receive(); got != seq {
+			if got := nextFrame(); got != seq {
 				t.Fatalf("replayed sequence %d, want %d", got, seq)
 			}
 
-			first := drop(1)
-			checkWait(nextAttempt().Sub(first), base)
-			if got := receive(); got != seq {
-				t.Fatalf("second replay sequence %d, want %d", got, seq)
+			drop(1)
+			expectReconnectWait(t, events, base)
+			expectReconnectDial(t, events)
+			if got := nextFrame(); got != seq {
+				t.Fatalf("replayed sequence %d, want %d", got, seq)
 			}
 
-			// Observe a failure in the next cycle, then close during backoff.
-			for len(warnings) > 0 {
-				<-warnings
-			}
+			// Hold the retry after timer setup until Close has cancelled it.
+			const longWait = time.Hour
+			reconnectRetryDelay.Store(int64(longWait))
+			cancelNextWait.Store(true)
 			drop(100)
+			expectReconnectWait(t, events, longWait)
+			closed := make(chan error, 1)
+			go func() {
+				_, err := client.Close()
+				closed <- err
+			}()
 			select {
-			case <-warnings:
-			case <-time.After(time.Second):
-				t.Fatal("refusal did not reach the retry path")
+			case <-client.closeCtx.Done():
+				release()
+			case <-time.After(10 * time.Second):
+				t.Fatal("Close did not cancel the reconnect")
 			}
-			if _, err := client.Close(); err != nil {
-				t.Fatal(err)
+			select {
+			case err := <-closed:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("Close did not return")
 			}
 			waitFor(t, "reconnect loop cancellation", func() bool {
 				return atomic.LoadUint32(&client.isReconnecting) == 0
 			})
 			select {
-			case <-attempts:
-				t.Fatal("client dialed again after the refusal and close")
+			case event := <-events:
+				t.Fatalf("unexpected event after close: %v", event)
 			default:
 			}
 		})
+	}
+}
+
+func TestInitialProxyDialJitter(t *testing.T) {
+	events := make(chan time.Duration, 8)
+	backend := newAckDrivenServerWithAdmission(t, func() bool {
+		events <- reconnectTestDial
+		return false
+	})
+	client, err := NewClient(t.Context(), ClientOptions{
+		Identity: Identity{Oid: uuid.NewString(), InstallationKey: "test"},
+		DestURL:  backend.url(),
+		Hostname: "initial-proxy-test",
+		Platform: "text",
+		Proxy:    ProxyOptions{URL: newReconnectTestProxy(t, backend.srv.Listener.Addr().String())},
+		DebugLog: func(message string) {
+			if delay, ok := reconnectDebugDelay(t, message); ok {
+				events <- delay
+			}
+		},
+	})
+	if err == nil {
+		client.Close()
+		t.Fatal("NewClient succeeded despite persistent refusals")
+	}
+	expectReconnectDial(t, events)
+	first := expectReconnectWait(t, events, time.Second)
+	expectReconnectDial(t, events)
+	second := expectReconnectWait(t, events, 2*time.Second)
+	expectReconnectDial(t, events)
+	if first+second >= 3*time.Second {
+		t.Fatalf("initial proxy waits hit the fixed delay of %v", first+second)
+	}
+	select {
+	case event := <-events:
+		t.Fatalf("unexpected event after three failed dials: %v", event)
+	default:
 	}
 }
 
