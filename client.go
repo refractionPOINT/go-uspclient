@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -63,14 +64,46 @@ type Client struct {
 	closeCancel context.CancelFunc
 }
 
-// reconnectRetryDelay is how long a background reconnect waits between failed
-// attempts, in nanoseconds. Atomic so tests can shorten it while a reconnect
-// goroutine from an earlier test is still winding down.
+// reconnectRetryDelay is the ceiling for the first wait, in nanoseconds.
+// Tests shorten it without racing reconnect goroutines that are winding down.
 var reconnectRetryDelay atomic.Int64
 
 const establishedWriteTimeout = 30 * time.Minute
 
-func init() { reconnectRetryDelay.Store(int64(5 * time.Second)) }
+func init() { reconnectRetryDelay.Store(int64(4 * time.Second)) }
+
+// reconnectBackoff is owned by a single connection setup or recovery loop.
+// The same sequence covers inner proxy retries and outer reconnect attempts.
+type reconnectBackoff struct {
+	ceiling time.Duration
+	max     time.Duration
+	until   time.Time
+}
+
+func (b *reconnectBackoff) wait(ctx context.Context, debugLog func(string)) error {
+	scheduled := b.until.IsZero()
+	var delay time.Duration
+	if scheduled {
+		floor := b.ceiling / 2
+		delay = floor + rand.N(b.ceiling-floor+1)
+		b.until = time.Now().Add(delay)
+		b.ceiling = min(2*b.ceiling, b.max)
+	}
+	timer := time.NewTimer(time.Until(b.until))
+	defer timer.Stop()
+	if scheduled && debugLog != nil {
+		debugLog("usp-client retry in " + delay.String())
+	}
+	select {
+	case <-ctx.Done():
+		// If a per-attempt timeout interrupted the wait, the outer loop
+		// waits only the remaining time before its next dial.
+		return ctx.Err()
+	case <-timer.C:
+		b.until = time.Time{}
+		return nil
+	}
+}
 
 var errClientClosing = errors.New("client is closing")
 
@@ -505,13 +538,16 @@ func (c *Client) createProxyDialer() (*websocket.Dialer, error) {
 }
 
 func (c *Client) connect(ctx context.Context) error {
-	return c.connectBeforeWorkers(ctx, nil)
+	// Keep the bounded initial proxy dial budget (three dials, at most
+	// three seconds of retry waits), with jitter within that budget.
+	backoff := reconnectBackoff{ceiling: time.Second, max: 2 * time.Second}
+	return c.connectBeforeWorkers(ctx, nil, &backoff)
 }
 
 // beforeWorkers hands reconnect ownership back before the new workers can
 // request another reconnect. Otherwise an immediate failure can be forgotten
 // while the previous reconnect owner is still returning from connect.
-func (c *Client) connectBeforeWorkers(ctx context.Context, beforeWorkers func()) error {
+func (c *Client) connectBeforeWorkers(ctx context.Context, beforeWorkers func(), backoff *reconnectBackoff) error {
 	c.log("usp-client connecting")
 	c.connMutex.Lock()
 	defer c.connMutex.Unlock()
@@ -536,12 +572,12 @@ func (c *Client) connectBeforeWorkers(ctx context.Context, beforeWorkers func())
 
 	// Try to connect with retry logic for proxy connections
 	var conn *websocket.Conn
-	maxRetries := 1
+	maxAttempts := 1
 	if c.options.Proxy.URL != "" {
-		maxRetries = 3 // 3 retries for proxy connections
+		maxAttempts = 3
 	}
 
-	for i := 0; i < maxRetries; i++ {
+	for i := 0; i < maxAttempts; i++ {
 		// Check if context is cancelled before attempting dial
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -551,13 +587,10 @@ func (c *Client) connectBeforeWorkers(ctx context.Context, beforeWorkers func())
 			break
 		}
 
-		if i < maxRetries-1 {
+		if i < maxAttempts-1 {
 			c.onWarning(fmt.Sprintf("Dial attempt %d failed: %v, retrying...", i+1, err))
-			// Use select to allow context cancellation during backoff sleep
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Duration(i+1) * time.Second):
+			if err := backoff.wait(ctx, c.options.DebugLog); err != nil {
+				return err
 			}
 		}
 	}
@@ -728,6 +761,10 @@ func (c *Client) Reconnect() {
 			closeCtx = context.Background()
 		}
 
+		// The first attempt is immediate. A new loop after readiness
+		// starts from the first interval again.
+		first := time.Duration(reconnectRetryDelay.Load())
+		backoff := reconnectBackoff{ceiling: first, max: 2 * first}
 		for {
 			// Keep trying until connected, but only until Close() is called.
 			err := c.reconnectAttempt(closeCtx, func() {
@@ -735,7 +772,7 @@ func (c *Client) Reconnect() {
 				// isStart is set. This owner's defer must not clear its flag.
 				ownsReconnect = false
 				atomic.StoreUint32(&c.isReconnecting, 0)
-			})
+			}, &backoff)
 			if err == nil {
 				return
 			}
@@ -744,22 +781,20 @@ func (c *Client) Reconnect() {
 			}
 			c.setLastError(err)
 			c.onWarning(fmt.Sprintf("error reconnecting: %v", err))
-			select {
-			case <-closeCtx.Done():
+			if backoff.wait(closeCtx, c.options.DebugLog) != nil {
 				return
-			case <-time.After(time.Duration(reconnectRetryDelay.Load())):
 			}
 		}
 	}()
 }
 
-func (c *Client) reconnectAttempt(ctx context.Context, beforeWorkers func()) error {
+func (c *Client) reconnectAttempt(ctx context.Context, beforeWorkers func(), backoff *reconnectBackoff) error {
 	if c.options.ReconnectTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, c.options.ReconnectTimeout)
 		defer cancel()
 	}
-	return c.connectBeforeWorkers(ctx, beforeWorkers)
+	return c.connectBeforeWorkers(ctx, beforeWorkers, backoff)
 }
 
 // Ship queues a message for delivery, waiting up to timeout (0 = until there is
