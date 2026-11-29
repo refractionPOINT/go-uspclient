@@ -28,8 +28,16 @@ type ackDrivenServer struct {
 }
 
 func newAckDrivenServer(t *testing.T) *ackDrivenServer {
+	return newAckDrivenServerWithAdmission(t, nil)
+}
+
+func newAckDrivenServerWithAdmission(t *testing.T, admit func() bool) *ackDrivenServer {
 	s := &ackDrivenServer{received: make(chan uint64, 1000)}
 	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if admit != nil && !admit() {
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+			return
+		}
 		conn, err := wsUpgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
