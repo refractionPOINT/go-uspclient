@@ -151,6 +151,11 @@ type ClientOptions struct {
 	// The context passed to NewClient controls initial connection setup.
 	ReconnectTimeout time.Duration `json:"reconnect_timeout,omitempty" yaml:"reconnect_timeout,omitempty" msgpack:"reconnect_timeout,omitempty"`
 
+	// CrashReport, when set, is a report of a previous crash of this process
+	// to hand to the cloud on connection. Share one value between all the
+	// clients of a process: only one of them delivers it.
+	CrashReport *CrashReport `json:"-" yaml:"-" msgpack:"-"`
+
 	// Simple flag to operate the client as a sink for testing.
 	TestSinkMode bool `json:"-" yaml:"-" msgpack:"-"`
 
@@ -549,6 +554,15 @@ func (c *Client) connect(ctx context.Context) error {
 // while the previous reconnect owner is still returning from connect.
 func (c *Client) connectBeforeWorkers(ctx context.Context, beforeWorkers func(), backoff *reconnectBackoff) error {
 	c.log("usp-client connecting")
+	// Registered before the lock is taken, so it runs once the lock is
+	// released: the callback is the application's, and must not be able to
+	// hold up Close() or a reconnect.
+	var onCrashReportDelivered func()
+	defer func() {
+		if onCrashReportDelivered != nil {
+			onCrashReportDelivered()
+		}
+	}()
 	c.connMutex.Lock()
 	defer c.connMutex.Unlock()
 	if c.isClosing.Load() {
@@ -610,7 +624,16 @@ func (c *Client) connectBeforeWorkers(ctx context.Context, beforeWorkers func(),
 		conn.SetReadDeadline(deadline)
 	}
 
+	// At most one client of the process carries the crash report at a time.
+	// It counts as delivered once the cloud has accepted this connection.
+	crashReport, isCrashReportOurs := c.options.CrashReport.claim()
+	isCrashReportDelivered := false
+	if isCrashReportOurs {
+		defer func() { onCrashReportDelivered = c.options.CrashReport.release(isCrashReportDelivered) }()
+	}
+
 	if err := conn.WriteJSON(protocol.ConnectionHeader{
+		CrashReport:     crashReport,
 		Version:         protocol.CurrentVersion,
 		Oid:             c.options.Identity.Oid,
 		InstallationKey: c.options.Identity.InstallationKey,
@@ -657,6 +680,7 @@ func (c *Client) connectBeforeWorkers(ctx context.Context, beforeWorkers func(),
 		c.setLastError(err)
 		return err
 	}
+	isCrashReportDelivered = true
 
 	// Close() may have run while we were connecting (it only waits for us at
 	// disconnect()). Starting the workers now would resurrect a client that

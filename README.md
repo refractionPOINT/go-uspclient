@@ -127,6 +127,7 @@ Upon connecting, the client will issue a connection handshake to the server cont
 * `IsCompressed`: whether the cloud can expect the content shipped to it is compressed.
 * `DataFormat`: the rest of the connection can support `msgpack` or `json`.
 * `InstanceID`: an identifier unique to the instance of the adapter, used an indication the state of the adapter was reset.
+* `CrashReport`: optional, the report of a previous crash of the adapter process (see `uspclient.CrashReport`), at most 64 KB. Present only on the connection that delivers it.
 
 [Mapping Metadata](https://github.com/refractionPOINT/go-uspclient/blob/master/protocol/mapping.go)
 * `ParsingRE`: regular expression with [named capture groups](https://github.com/StefanSchroeder/Golang-Regex-Tutorial/blob/master/01-chapter2.markdown#named-matches). The name of each group will be used as the key in the converted JSON parsing.
