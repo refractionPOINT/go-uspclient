@@ -2,6 +2,7 @@ package uspclient
 
 import (
 	"sync"
+	"unicode/utf8"
 
 	"github.com/refractionPOINT/go-uspclient/protocol"
 )
@@ -31,7 +32,13 @@ func NewCrashReport(report string, onDelivered func()) *CrashReport {
 		return nil
 	}
 	if len(report) > protocol.MaxCrashReportSize {
-		report = report[:protocol.MaxCrashReportSize]
+		// Cut between two characters: half a multi-byte one would reach the
+		// cloud as a replacement character.
+		end := protocol.MaxCrashReportSize
+		for end > 0 && !utf8.RuneStart(report[end]) {
+			end--
+		}
+		report = report[:end]
 	}
 	return &CrashReport{text: report, onDelivered: onDelivered}
 }
@@ -52,18 +59,19 @@ func (r *CrashReport) claim() (report string, ok bool) {
 }
 
 // release ends a claim. An undelivered report goes back to being available
-// to the next connection attempt of any client.
-func (r *CrashReport) release(isDelivered bool) {
+// to the next connection attempt of any client. It returns what the caller
+// must run to tell the owner of a delivered report, nil when there is nothing
+// to run. It is returned and not called here so the caller can first let go
+// of its own locks: the callback belongs to the application and may be slow.
+func (r *CrashReport) release(isDelivered bool) (onDelivered func()) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.isClaimed = false
-	var onDelivered func()
-	if isDelivered {
-		r.text = ""
-		onDelivered = r.onDelivered
-		r.onDelivered = nil
+	if !isDelivered {
+		return nil
 	}
-	r.mu.Unlock()
-	if onDelivered != nil {
-		onDelivered()
-	}
+	r.text = ""
+	onDelivered = r.onDelivered
+	r.onDelivered = nil
+	return onDelivered
 }

@@ -554,6 +554,15 @@ func (c *Client) connect(ctx context.Context) error {
 // while the previous reconnect owner is still returning from connect.
 func (c *Client) connectBeforeWorkers(ctx context.Context, beforeWorkers func(), backoff *reconnectBackoff) error {
 	c.log("usp-client connecting")
+	// Registered before the lock is taken, so it runs once the lock is
+	// released: the callback is the application's, and must not be able to
+	// hold up Close() or a reconnect.
+	var onCrashReportDelivered func()
+	defer func() {
+		if onCrashReportDelivered != nil {
+			onCrashReportDelivered()
+		}
+	}()
 	c.connMutex.Lock()
 	defer c.connMutex.Unlock()
 	if c.isClosing.Load() {
@@ -620,7 +629,7 @@ func (c *Client) connectBeforeWorkers(ctx context.Context, beforeWorkers func(),
 	crashReport, isCrashReportOurs := c.options.CrashReport.claim()
 	isCrashReportDelivered := false
 	if isCrashReportOurs {
-		defer func() { c.options.CrashReport.release(isCrashReportDelivered) }()
+		defer func() { onCrashReportDelivered = c.options.CrashReport.release(isCrashReportDelivered) }()
 	}
 
 	if err := conn.WriteJSON(protocol.ConnectionHeader{
